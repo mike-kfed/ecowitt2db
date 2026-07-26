@@ -1,5 +1,4 @@
-use std::fs;
-use std::path::PathBuf;
+use std::{fs, path::PathBuf};
 
 use anyhow::Context;
 use serde::Deserialize;
@@ -13,8 +12,14 @@ pub struct InfluxDb {
 }
 
 #[derive(Deserialize)]
+pub struct PostgresDb {
+    pub uri: String,
+}
+
+#[derive(Deserialize)]
 pub struct Config {
-    pub influxdb: InfluxDb,
+    pub influxdb: Option<InfluxDb>,
+    pub postgresdb: Option<PostgresDb>,
     pub listen_port: u16,
 }
 

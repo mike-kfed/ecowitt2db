@@ -1,17 +1,22 @@
-use std::net::SocketAddr;
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
+use anyhow::Context;
 use axum::{
     Router,
     extract::{Form, State},
     routing::post,
 };
 use futures::prelude::*;
-use influxdb2::Client;
-use influxdb2::models::DataPoint;
+use influxdb2::{Client, models::DataPoint};
 use serde::Deserialize;
+use sqlx::{PgPool, postgres::PgPoolOptions};
 
 mod config;
+
+struct AppState {
+    config: config::Config,
+    pool: PgPool,
+}
 
 /// Incoming form data from the Ecowitt compatible device.
 /// Field names must match weather stations output.
@@ -120,66 +125,166 @@ fn fahrenheit_to_celsius(fahrenheit: f64) -> f64 {
 }
 
 async fn handle_ecowitt_data(
-    State(cfg): State<Arc<config::Config>>,
+    State(state): State<Arc<AppState>>,
     Form(payload): Form<EcowittPayload>,
 ) -> String {
     let battery_ok = payload.wh65batt == 0;
     let data: MetricWeather = payload.into();
 
-    let bucket = cfg.influxdb.bucket.as_str();
-    let client = Client::new(
-        cfg.influxdb.host.as_str(),
-        cfg.influxdb.org.as_str(),
-        cfg.influxdb.token.as_str(),
-    );
+    let mut r = "ERROR".to_string();
+    if let Some(ref influxdb) = state.config.influxdb {
+        let bucket = influxdb.bucket.as_str();
+        let client = Client::new(
+            influxdb.host.as_str(),
+            influxdb.org.as_str(),
+            influxdb.token.as_str(),
+        );
 
-    let points = [
-        DataPoint::builder("outdoor")
-            .field("temperature", data.temp_outdoors)
-            .field("humidity", i64::from(data.humidity_outdoors))
-            .field("windspeed", data.windspeed)
-            .field("windgust", data.windgust)
-            .field("winddir", i64::from(data.winddir))
-            .field("rainrate", data.rain.rainrate)
-            .field("pressure", data.pressure_rel)
-            .field("solarradiation", data.solarradiation)
-            .field("uv", i64::from(data.uv))
-            .field("vpd", data.vpd)
-            .build()
-            .unwrap(),
-        DataPoint::builder("indoor")
-            .field("temperature", data.temp_indoors)
-            .field("humidity", i64::from(data.humidity_indoors))
-            .build()
-            .unwrap(),
-        DataPoint::builder("station")
-            .field("battery_ok", battery_ok)
-            .build()
-            .unwrap(),
-    ];
+        let points = [
+            DataPoint::builder("outdoor")
+                .field("temperature", data.temp_outdoors)
+                .field("humidity", i64::from(data.humidity_outdoors))
+                .field("windspeed", data.windspeed)
+                .field("windgust", data.windgust)
+                .field("winddir", i64::from(data.winddir))
+                .field("rainrate", data.rain.rainrate)
+                .field("pressure", data.pressure_rel)
+                .field("solarradiation", data.solarradiation)
+                .field("uv", i64::from(data.uv))
+                .field("vpd", data.vpd)
+                .build()
+                .unwrap(),
+            DataPoint::builder("indoor")
+                .field("temperature", data.temp_indoors)
+                .field("humidity", i64::from(data.humidity_indoors))
+                .build()
+                .unwrap(),
+            DataPoint::builder("station")
+                .field("battery_ok", battery_ok)
+                .build()
+                .unwrap(),
+        ];
 
-    match client.write(bucket, stream::iter(points)).await {
-        Ok(_) => "OK".to_string(),
-        Err(e) => {
-            eprintln!("{e:?}");
-            "ERROR".to_string()
-        }
+        r = match client.write(bucket, stream::iter(points)).await {
+            Ok(_) => "OK".to_string(),
+            Err(e) => {
+                eprintln!("{e:?}");
+                "ERROR".to_string()
+            }
+        };
     }
+    if state.config.postgresdb.is_some() {
+        if let Err(e) = insert_indoor(&state.pool, &data).await {
+            eprintln!("indoor {e:?}");
+            return "ERROR".to_string();
+        }
+        if let Err(e) = insert_outdoor(&state.pool, &data).await {
+            eprintln!("outdoor {e:?}");
+            return "ERROR".to_string();
+        }
+        if let Err(e) = insert_battery(&state.pool, battery_ok).await {
+            eprintln!("outdoor {e:?}");
+            return "ERROR".to_string();
+        }
+        return "OK".to_string();
+    }
+    eprintln!("Neither InfluxDB nor PostgreSQL config found");
+    r
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Arc::new(config::Config::new("ecowitt2db.toml")?);
+    let config = config::Config::new("ecowitt2db.toml")?;
+    assert!(config.influxdb.is_some() || config.postgresdb.is_some());
 
+    let pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(
+            &config
+                .postgresdb
+                .as_ref()
+                .map(|postgres| postgres.uri.to_string())
+                .unwrap_or_else(|| "pgsql:///weather".to_string()),
+        )
+        .await
+        .context("Failed to connect to PostgreSQL")?;
+    let app_state = Arc::new(AppState { config, pool });
     let app = Router::new()
         .route("/data/report", post(handle_ecowitt_data))
         .route("/data/report/", post(handle_ecowitt_data))
-        .with_state(config.clone());
+        .with_state(app_state.clone());
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.listen_port));
+    let addr = SocketAddr::from(([0, 0, 0, 0], app_state.config.listen_port));
     println!("listening on {addr}");
 
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     axum::serve(listener, app).await.unwrap();
     Ok(())
+}
+
+async fn insert_indoor(pool: &PgPool, data: &MetricWeather) -> anyhow::Result<u64> {
+    // Build a multi-row VALUES clause for efficiency.
+    let result = sqlx::query(
+        "INSERT INTO indoor (
+            log_date, temperature, humidity)
+            values
+            (NOW(), $1, $2) ",
+    )
+    .bind(data.temp_indoors * 10.0)
+    .bind(data.humidity_indoors)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
+async fn insert_outdoor(pool: &PgPool, data: &MetricWeather) -> anyhow::Result<u64> {
+    // Build a multi-row VALUES clause for efficiency.
+    let result = sqlx::query(
+        "INSERT INTO outdoor (
+            log_date, temperature, humidity, windspeed, windgust, winddir,
+            pressure, rainrate, solarradiation, uv, vpd
+        ) values
+        (NOW(), $1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+    )
+    .bind(data.temp_outdoors * 10.)
+    .bind(data.humidity_outdoors)
+    .bind(data.windspeed * 10.)
+    .bind(data.windgust * 10.)
+    .bind(i16::try_from(data.winddir)?)
+    .bind(data.pressure_rel * 10.)
+    .bind(data.rain.rainrate * 10.)
+    .bind(data.solarradiation * 10.)
+    .bind(data.uv)
+    .bind(data.vpd * 10.)
+    .execute(pool)
+    .await?;
+
+    Ok(result.rows_affected())
+}
+
+async fn insert_battery(pool: &PgPool, battery_ok: bool) -> anyhow::Result<u64> {
+    let result = sqlx::query(
+        "INSERT INTO battery (
+            log_date, is_ok)
+    SELECT NOW(), $1
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM battery
+        ORDER BY log_date DESC
+        LIMIT 1
+        OFFSET 0
+    )
+    OR (
+        SELECT is_ok
+        FROM battery
+        ORDER BY log_date DESC
+        LIMIT 1
+    ) IS DISTINCT FROM $1;
+             ",
+    )
+    .bind(battery_ok)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }
