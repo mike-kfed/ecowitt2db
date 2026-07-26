@@ -1,4 +1,8 @@
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use anyhow::Context;
 use axum::{
@@ -192,22 +196,50 @@ async fn handle_ecowitt_data(
     r
 }
 
+/// Connect to PostgreSQL, retrying with exponential back-off (capped at 10s
+/// between attempts) when the database is not yet available. Gives up after
+/// 2 minutes of trying.
+async fn connect_with_backoff(uri: &str) -> anyhow::Result<PgPool> {
+    const MAX_ELAPSED: Duration = Duration::from_secs(120);
+    const MAX_BACKOFF: Duration = Duration::from_secs(10);
+
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(500);
+    loop {
+        match PgPoolOptions::new()
+            .max_connections(5)
+            .connect(uri)
+            .await
+        {
+            Ok(pool) => return Ok(pool),
+            Err(e) => {
+                let elapsed = start.elapsed();
+                if elapsed + backoff >= MAX_ELAPSED {
+                    return Err(e)
+                        .context("Failed to connect to PostgreSQL within 2 minutes");
+                }
+                eprintln!(
+                    "PostgreSQL not available ({e}); retrying in {:.1}s",
+                    backoff.as_secs_f64()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let config = config::Config::new("ecowitt2db.toml")?;
     assert!(config.influxdb.is_some() || config.postgresdb.is_some());
 
-    let pool = PgPoolOptions::new()
-        .max_connections(5)
-        .connect(
-            &config
-                .postgresdb
-                .as_ref()
-                .map(|postgres| postgres.uri.to_string())
-                .unwrap_or_else(|| "pgsql:///weather".to_string()),
-        )
-        .await
-        .context("Failed to connect to PostgreSQL")?;
+    let uri = config
+        .postgresdb
+        .as_ref()
+        .map(|postgres| postgres.uri.to_string())
+        .unwrap_or_else(|| "pgsql:///weather".to_string());
+    let pool = connect_with_backoff(&uri).await?;
     let app_state = Arc::new(AppState { config, pool });
     let app = Router::new()
         .route("/data/report", post(handle_ecowitt_data))
