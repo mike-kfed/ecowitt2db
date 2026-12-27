@@ -4,20 +4,24 @@ Emulates an ecowitt server endpoint. Converts the values to metric and stores th
 
 ## Install
 
-Build it on a compatible machine, and copy it over:
+1. Build it on a compatible machine, and copy it over:
 
 ```bash
 cargo build --release
 scp target/release/ecowitt2db target-server:
+scp target/release/create_partitions target-server:
 ```
 
-Modify `ecowitt2db.toml.example` to your InfluxDB credentials and copy it to the target-server as `ecowitt2db.toml`.
+2. Modify `ecowitt2db.toml.example` to your InfluxDB credentials and copy it to the target-server as `ecowitt2db.toml`.
+3. Run `./create_partitions` first to ensure that the DB schema and partitions exist.
+4. Configure a periodic cronjob for `./create_partitions`
+5. Follow instructions how to run the service:
 
 ### run on boot for systemd
 
 create `/etc/systemd/system/ecowitt2db.service`
 
-```
+```text
 [Unit]
 Description=ecowitt2db Service
 After=grafana-server.service
@@ -47,7 +51,10 @@ journalctl -f -u ecowitt2db
 
 **TODO**
 
-To downsample historical data in InfluxDB v2, you should use InfluxDB tasks and Flux queries to aggregate and store down-sampled data in separate buckets with longer retention policies. This approach allows you to keep high-resolution raw data for a shorter period and store summarized, lower-resolution data for longer, saving storage space and improving query performance for historical analysis.
+To downsample historical data in InfluxDB v2, you should use InfluxDB tasks and Flux queries to aggregate and store
+down-sampled data in separate buckets with longer retention policies. This approach allows you to keep high-resolution
+raw data for a shorter period and store summarized, lower-resolution data for longer, saving storage space and improving
+query performance for historical analysis.
 
 ## POST Data format
 
