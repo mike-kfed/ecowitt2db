@@ -4,11 +4,12 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-anyhow = "1.0.102"
-axum = "0.8.8"
-futures = "0.3.32"
+anyhow = "1.0.105"
+axum = "0.8.9"
+futures = "0.3.34"
 influxdb2 = "0.5.2"
-serde = { version = "1.0.228", features = ["derive"] }
-sqlx = { version = "0.8.6", features = ["postgres", "chrono", "runtime-tokio-rustls", "uuid"] }
-tokio = { version = "1.50.0", features = ["full"] }
-toml = "1.1.2"
+jiff = "1"
+serde = { version = "1.0.230", features = ["derive"] }
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio", "tls-rustls", "uuid"] }
+tokio = { version = "1.55.0", features = ["full"] }
+toml = "1.2.3"

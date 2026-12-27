@@ -10,12 +10,11 @@ use axum::{
     extract::{Form, State},
     routing::post,
 };
+use ecowitt2db::config;
 use futures::prelude::*;
 use influxdb2::{Client, models::DataPoint};
 use serde::Deserialize;
 use sqlx::{PgPool, postgres::PgPoolOptions};
-
-mod config;
 
 struct AppState {
     config: config::Config,
@@ -206,17 +205,12 @@ async fn connect_with_backoff(uri: &str) -> anyhow::Result<PgPool> {
     let start = Instant::now();
     let mut backoff = Duration::from_millis(500);
     loop {
-        match PgPoolOptions::new()
-            .max_connections(5)
-            .connect(uri)
-            .await
-        {
+        match PgPoolOptions::new().max_connections(5).connect(uri).await {
             Ok(pool) => return Ok(pool),
             Err(e) => {
                 let elapsed = start.elapsed();
                 if elapsed + backoff >= MAX_ELAPSED {
-                    return Err(e)
-                        .context("Failed to connect to PostgreSQL within 2 minutes");
+                    return Err(e).context("Failed to connect to PostgreSQL within 2 minutes");
                 }
                 eprintln!(
                     "PostgreSQL not available ({e}); retrying in {:.1}s",
